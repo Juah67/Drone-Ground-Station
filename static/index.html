@@ -1,0 +1,458 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Mission Planner — SASP</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- ================= TOP BAR ================= -->
+  <header class="topbar">
+    <div class="brand-group">
+      <div class="brand-logo">
+        <div class="brand-title">
+          <strong>MISSION PLANNER</strong>
+        </div>
+      </div>
+
+      <nav class="nav-tabs" role="tablist">
+        <button class="nav-tab active" data-main-tab="flightData">Vuelo</button>
+        <button class="nav-tab" data-main-tab="flightPlan">Misión</button>
+        <button class="nav-tab" data-main-tab="geofence">Geofence</button>
+        <button class="nav-tab" data-main-tab="configParams">Parámetros</button>
+      </nav>
+    </div>
+
+    <!-- Live Status Strip -->
+    <div class="status-strip">
+      <div id="armStatusPill" class="status-pill disarmed">
+        <span class="dot"></span>
+        <span id="armStatusText">Desconectado</span>
+      </div>
+      <div id="flightModeBadge" class="mode-badge tabular">SIN ENLACE</div>
+      <div class="status-pill tabular" title="Estado GPS y número de satélites">
+        <span>GPS</span>
+        <strong id="topGpsText">0 sats</strong>
+      </div>
+      <div class="status-pill tabular" title="Voltaje y porcentaje restante">
+        <span>BAT</span>
+        <strong id="topBattText">0.0V (0%)</strong>
+      </div>
+    </div>
+
+    <!-- Connection Bar -->
+    <div class="conn-bar">
+      <select id="linkSelect" class="select-ctrl" style="min-width: 210px;" title="Puerto serie, TCP SITL o Simulador Interno"></select>
+      <button id="refreshLinksBtn" class="btn" title="Actualizar puertos COM">COM</button>
+      <select id="baudSelect" class="select-ctrl tabular" title="Velocidad en baudios">
+        <option value="115200" selected>115200</option>
+        <option value="57600">57600</option>
+        <option value="921600">921600</option>
+      </select>
+      <button id="connectBtn" class="btn btn-connect">Conectar</button>
+    </div>
+  </header>
+
+  <!-- ================= MAIN WORKSPACE ================= -->
+  <main class="workspace">
+    <aside class="left-dock" id="leftDock">
+      <!-- 1. FLIGHT DATA LEFT PANEL -->
+      <div id="panelFlightData" style="display:flex; flex-direction:column; height:100%; overflow:hidden;">
+        <div class="pfd-wrapper">
+          <canvas id="pfdCanvas" width="360" height="200"></canvas>
+        </div>
+
+        <div class="subtabs">
+          <button class="subtab-btn active" data-subtab="quick">Datos</button>
+          <button class="subtab-btn" data-subtab="actions">Control</button>
+          <button class="subtab-btn" data-subtab="gauges">Gráfica</button>
+          <button class="subtab-btn" data-subtab="messages">Consola</button>
+        </div>
+
+        <!-- Subtab 1: Quick Telemetry Readouts -->
+        <div class="subtab-content active" id="subtab-quick">
+          <div class="quick-grid">
+            <div class="quick-card">
+              <span class="lbl">Altitud (m)</span>
+              <span class="val tabular" id="qAlt">0.00</span>
+              <span class="sub tabular" id="qAltMsl">MSL: 12.0 m</span>
+            </div>
+            <div class="quick-card">
+              <span class="lbl">Velocidad (m/s)</span>
+              <span class="val tabular" id="qGs">0.00</span>
+              <span class="sub tabular" id="qAs">AirSpeed: 0.00 m/s</span>
+            </div>
+            <div class="quick-card">
+              <span class="lbl">Vel. Vertical (m/s)</span>
+              <span class="val tabular" id="qClimb">0.00</span>
+              <span class="sub tabular" id="qThrottle">Throttle: 0%</span>
+            </div>
+            <div class="quick-card">
+              <span class="lbl">Distancia Home (m)</span>
+              <span class="val tabular" id="qDistHome">0.0</span>
+              <span class="sub tabular" id="qWpState">WP: —</span>
+            </div>
+            <div class="quick-card">
+              <span class="lbl">Rumbo (°)</span>
+              <span class="val tabular" id="qHeading">0.0°</span>
+              <span class="sub tabular" id="qAttitude">P: 0.0° · R: 0.0°</span>
+            </div>
+            <div class="quick-card">
+              <span class="lbl">Batería</span>
+              <span class="val tabular" id="qVoltage">0.00 V</span>
+              <span class="sub tabular" id="qCurrent">0.0 A · 0%</span>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div class="panel-card-title">
+              <span>Mandos de vuelo</span>
+              <span class="tabular" id="quickStateLabel">DISCONNECTED</span>
+            </div>
+            <div class="row-inline">
+              <button class="btn" id="qArmBtn" style="flex:1;">Armar</button>
+              <input type="number" id="qTakeoffAlt" class="input-ctrl tabular" value="10" min="1" max="120" style="width:62px;" title="Altura de despegue (m)" />
+              <button class="btn btn-emerald" id="qTakeoffBtn" style="flex:1.2;">Despegar (m)</button>
+            </div>
+            <div class="row-2">
+              <button class="btn" id="qRtlBtn">RTL</button>
+              <button class="btn btn-crimson" id="qLandBtn">Aterrizar</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Subtab 2: Actions & 3x3 Flight Pad -->
+        <div class="subtab-content" id="subtab-actions">
+          <div class="panel-card">
+            <div class="panel-card-title">Modo y armado</div>
+            <div class="row-inline">
+              <select id="modeSelect" class="select-ctrl" style="flex:1;">
+                <option value="GUIDED">GUIDED</option>
+                <option value="LOITER">LOITER</option>
+                <option value="AUTO">AUTO</option>
+                <option value="RTL">RTL</option>
+                <option value="LAND">LAND</option>
+                <option value="STABILIZE">STABILIZE</option>
+                <option value="POSHOLD">POSHOLD</option>
+              </select>
+              <button class="btn" id="setModeBtn">Aplicar</button>
+            </div>
+            <div class="row-2">
+              <button class="btn" id="actArmBtn">Armar motores</button>
+              <button class="btn btn-crimson" id="actDisarmBtn">Desarmar</button>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div class="panel-card-title">Altitud, velocidad y rumbo</div>
+            <div class="row-inline">
+              <span style="width:80px; color:var(--ink-secondary);">Altitud (m):</span>
+              <input type="number" id="flyAltInput" class="input-ctrl tabular" value="15" min="1" max="120" style="width:70px;" />
+              <button class="btn btn-emerald" id="changeAltBtn" style="flex:1;">Aplicar</button>
+            </div>
+            <div class="row-inline">
+              <span style="width:80px; color:var(--ink-secondary);">Velocidad:</span>
+              <input type="range" id="speedSlider" min="1" max="20" step="0.5" value="5" style="flex:1;" />
+              <span id="speedValLbl" class="tabular" style="width:48px; text-align:right;">5.0 m/s</span>
+            </div>
+            <div class="row-inline">
+              <span style="width:80px; color:var(--ink-secondary);">Rumbo (°):</span>
+              <input type="number" id="headingInput" class="input-ctrl tabular" value="90" min="0" max="359" style="width:70px;" />
+              <button class="btn" id="setHeadingBtn">Fijar</button>
+              <button class="btn" id="lockHeadingBtn" title="Bloquear o liberar giro automático">Libre</button>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div class="panel-card-title">
+              <span>Navegación manual</span>
+              <label style="display:flex; align-items:center; gap:5px; cursor:pointer; color:var(--ink);">
+                <input type="checkbox" id="kbdFlightToggle" /> Teclado WASD
+              </label>
+            </div>
+            <div class="pad-layout">
+              <div class="pad-grid">
+                <button class="pad-btn" data-go="NorthWest">NW</button>
+                <button class="pad-btn" data-go="North">N</button>
+                <button class="pad-btn" data-go="NorthEast">NE</button>
+                <button class="pad-btn" data-go="West">W</button>
+                <button class="pad-btn stop-btn" data-go="Stop">Parar</button>
+                <button class="pad-btn" data-go="East">E</button>
+                <button class="pad-btn" data-go="SouthWest">SW</button>
+                <button class="pad-btn" data-go="South">S</button>
+                <button class="pad-btn" data-go="SouthEast">SE</button>
+              </div>
+              <div class="pad-vert">
+                <button class="pad-btn" data-go="Up">Subir</button>
+                <button class="pad-btn" data-go="Down">Bajar</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Subtab 3: Live Strip Chart -->
+        <div class="subtab-content" id="subtab-gauges">
+          <div class="panel-card" style="flex:1; border-bottom:none;">
+            <div class="panel-card-title">Telemetría en tiempo real</div>
+            <div style="display:flex; gap:12px; font-size:11px; font-weight:600;">
+              <span style="color:#111111;">— Altitud (m)</span>
+              <span style="color:#FF4F00;">— Velocidad (m/s)</span>
+              <span style="color:#52525B;">— Pitch (°)</span>
+              <span style="color:#A1A1AA;">— Roll (°)</span>
+            </div>
+            <canvas id="telemetryChart" width="330" height="220" style="width:100%; flex:1; background:#FFFFFF; border:1px solid var(--border);"></canvas>
+          </div>
+        </div>
+
+        <!-- Subtab 4: MAVLink Console Messages -->
+        <div class="subtab-content" id="subtab-messages">
+          <div class="console-list" id="mavConsole"></div>
+        </div>
+      </div>
+
+      <!-- 2. FLIGHT PLAN LEFT PANEL -->
+      <div id="panelFlightPlan" style="display:none; flex-direction:column; height:100%; overflow-y:auto;">
+        <div class="panel-card">
+          <div class="panel-card-title">
+            <span>Plan de misión</span>
+            <span class="tabular" id="fpCountBadge">0 WPs</span>
+          </div>
+          <p style="font-size:11.5px; color:var(--ink-secondary);">
+            Haz clic izquierdo en el mapa para añadir waypoints o arrástralos para ajustar su posición.
+          </p>
+          <div class="row-2">
+            <div>
+              <label style="font-size:11px; color:var(--ink-secondary);">Altitud por defecto (m)</label>
+              <input type="number" id="fpDefaultAlt" class="input-ctrl tabular" value="15" min="2" max="120" style="width:100%; margin-top:4px;" />
+            </div>
+            <div>
+              <label style="font-size:11px; color:var(--ink-secondary);">Velocidad (m/s)</label>
+              <input type="number" id="fpSpeed" class="input-ctrl tabular" value="6" min="1" max="20" style="width:100%; margin-top:4px;" />
+            </div>
+          </div>
+        </div>
+
+        <div class="quick-grid">
+          <div class="quick-card">
+            <span class="lbl">Distancia total</span>
+            <span class="val tabular" style="font-size:18px;" id="fpTotalDist">0 m</span>
+          </div>
+          <div class="quick-card">
+            <span class="lbl">Tiempo estimado</span>
+            <span class="val tabular" style="font-size:18px;" id="fpEstTime">00:00</span>
+          </div>
+        </div>
+
+        <div class="panel-card">
+          <div class="panel-card-title">Generadores automáticos</div>
+          <div class="row-2">
+            <button class="btn" id="genGridBtn">Grilla barrido</button>
+            <button class="btn" id="genOrbitBtn">Órbita 360°</button>
+          </div>
+          <div class="row-2">
+            <div>
+              <label style="font-size:11px; color:var(--ink-secondary);">Tamaño / Radio (m)</label>
+              <input type="number" id="genSizeInput" class="input-ctrl tabular" value="35" min="10" max="250" style="width:100%; margin-top:3px;" />
+            </div>
+            <div>
+              <label style="font-size:11px; color:var(--ink-secondary);">Pasadas / Puntos</label>
+              <input type="number" id="genLinesInput" class="input-ctrl tabular" value="5" min="3" max="16" style="width:100%; margin-top:3px;" />
+            </div>
+          </div>
+        </div>
+
+        <div class="panel-card">
+          <div class="panel-card-title">Autopiloto</div>
+          <button class="btn btn-emerald" id="uploadMissionBtn" style="width:100%;">Subir al dron</button>
+          <div class="row-2">
+            <button class="btn" id="downloadMissionBtn">Leer del dron</button>
+            <button class="btn btn-crimson" id="executeMissionBtn">Ejecutar</button>
+          </div>
+          <button class="btn" id="clearMissionBtn">Limpiar waypoints</button>
+        </div>
+
+        <div class="panel-card" style="border-bottom:none;">
+          <div class="panel-card-title">Archivo (.waypoints)</div>
+          <div class="row-2">
+            <button class="btn" id="exportWpBtn">Guardar</button>
+            <button class="btn" id="importWpBtn">Cargar</button>
+            <input type="file" id="importWpFile" accept=".waypoints,.txt,.json" style="display:none;" />
+          </div>
+        </div>
+      </div>
+
+      <!-- 3. GEOFENCE / SCENARIOS LEFT PANEL -->
+      <div id="panelGeofence" style="display:none; flex-direction:column; height:100%; overflow-y:auto;">
+        <div class="panel-card">
+          <div class="panel-card-title">Zonas de geofence</div>
+          <p style="font-size:11.5px; color:var(--ink-secondary);">
+            Define un área de inclusión y obstáculos de exclusión sobre el mapa.
+          </p>
+          <div class="row-2">
+            <button class="btn btn-emerald" id="drawIncPolyBtn">+ Inclusión</button>
+            <button class="btn btn-crimson" id="drawExcPolyBtn">+ Exclusión</button>
+          </div>
+          <div class="row-inline">
+            <button class="btn btn-crimson" id="drawExcCircleBtn" style="flex:1;">+ Círculo exclusión</button>
+            <input type="number" id="circleRadiusInput" class="input-ctrl tabular" value="8" min="2" max="150" style="width:68px;" title="Radio en metros" />
+            <span style="color:var(--ink-secondary);">m</span>
+          </div>
+          <button class="btn" id="finishPolyBtn" style="display:none; width:100%;">Cerrar polígono actual</button>
+        </div>
+
+        <div class="panel-card">
+          <div class="panel-card-title">Reglas de seguridad</div>
+          <div class="row-inline" style="justify-content:space-between;">
+            <span>Geofence activo</span>
+            <input type="checkbox" id="fenceEnabledChk" checked />
+          </div>
+          <div class="row-inline">
+            <span style="flex:1; color:var(--ink-secondary);">Altitud máxima (m):</span>
+            <input type="number" id="fenceMaxAlt" class="input-ctrl tabular" value="60" min="5" max="300" style="width:80px;" />
+          </div>
+          <div class="row-inline">
+            <span style="flex:1; color:var(--ink-secondary);">Acción al violar:</span>
+            <select id="fenceActionSelect" class="select-ctrl">
+              <option value="BRAKE" selected>BRAKE</option>
+              <option value="RTL">RTL</option>
+              <option value="REPORT">REPORT</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="panel-card">
+          <div class="panel-card-title">Escenarios guardados</div>
+          <div class="row-inline">
+            <select id="savedScenariosSelect" class="select-ctrl" style="flex:1;"></select>
+            <button class="btn" id="loadScenarioBtn">Cargar</button>
+          </div>
+          <div id="fenceZonesList" style="display:flex; flex-direction:column; gap:4px; margin-top:4px;"></div>
+        </div>
+
+        <div class="panel-card" style="border-bottom:none;">
+          <div class="panel-card-title">Autopiloto</div>
+          <button class="btn btn-emerald" id="uploadFenceBtn">Subir escenario</button>
+          <div class="row-2">
+            <button class="btn" id="downloadFenceBtn">Leer del dron</button>
+            <button class="btn" id="clearFenceBtn">Borrar</button>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- RIGHT STAGE: Interactive Map + Bottom Waypoint Table -->
+    <section class="map-stage" id="mapStage">
+      <div class="map-overlay-top">
+        <div class="map-toolbar">
+          <button class="map-chip active" data-layer="sat">Satélite</button>
+          <button class="map-chip" data-layer="osm">Mapa</button>
+          <button class="map-chip" data-layer="light">Claro</button>
+          <span style="width:1px; height:14px; background:var(--border);"></span>
+          <button class="map-chip active" id="followDroneBtn">Seguir dron</button>
+          <button class="map-chip" id="centerDroneBtn">Centrar dron</button>
+          <button class="map-chip" id="centerEetacBtn">EETAC</button>
+          <button class="map-chip" id="clearTrailBtn">Limpiar estela</button>
+        </div>
+
+        <div class="coords-hud tabular" id="mapCoordsHud">
+          LAT: 41.276410 · LON: 1.988650
+        </div>
+      </div>
+
+      <div id="breachBanner" class="breach-banner">
+        Violación de geofence detectada — límite activo
+      </div>
+
+      <div id="map"></div>
+
+      <!-- Docked Waypoint Table -->
+      <div class="bottom-wp-dock" id="bottomWpDock">
+        <div class="dock-header">
+          <strong style="font-size:11.5px; letter-spacing:0.04em; text-transform:uppercase;">
+            Secuencia de waypoints
+          </strong>
+          <span style="font-size:11.5px; color:var(--ink-secondary);">
+            Despegue automático y RTL al finalizar
+          </span>
+        </div>
+        <div class="table-scroll">
+          <table class="mp-table">
+            <thead>
+              <tr>
+                <th style="width:44px;">#</th>
+                <th style="width:155px;">Comando</th>
+                <th style="width:90px;">P1</th>
+                <th style="width:130px;">Latitud</th>
+                <th style="width:130px;">Longitud</th>
+                <th style="width:90px;">Altitud (m)</th>
+                <th style="width:90px;">Tramo</th>
+                <th style="width:120px;">Orden</th>
+              </tr>
+            </thead>
+            <tbody id="wpTableBody" class="tabular"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. PARAMETERS VIEW -->
+    <section class="params-view" id="paramsView">
+      <aside class="params-sidebar">
+        <div style="padding:11px 14px; border-bottom:1px solid var(--border); background:var(--bg);">
+          <strong style="font-size:11px; letter-spacing:0.06em; text-transform:uppercase; color:var(--ink-secondary);">
+            Subsistemas
+          </strong>
+        </div>
+        <div class="group-list" id="paramGroupsList"></div>
+      </aside>
+
+      <div class="params-main">
+        <div class="params-toolbar">
+          <div class="row-inline" style="flex:1; max-width:420px;">
+            <input type="text" id="paramSearchInput" class="input-ctrl" placeholder="Buscar parámetro (ej. WPNAV_SPEED, RTL_ALT, FENCE)..." style="width:100%; padding:7px 10px;" />
+          </div>
+          <div class="row-inline">
+            <span class="tabular" id="paramCountInfo" style="color:var(--ink-secondary); margin-right:6px;">0 parámetros</span>
+            <button class="btn btn-emerald" id="saveParamsBtn">Guardar cambios (<span id="dirtyCount">0</span>)</button>
+            <button class="btn" id="importParamBtn">Cargar .param</button>
+            <input type="file" id="importParamFile" accept=".param,.parm,.txt" style="display:none;" />
+            <a href="/api/params/export" class="btn" style="text-decoration:none;">Exportar .param</a>
+          </div>
+        </div>
+        <div class="table-scroll" style="padding:0 16px 16px 16px;">
+          <table class="mp-table">
+            <thead>
+              <tr>
+                <th style="width:200px;">Parámetro</th>
+                <th style="width:130px;">Valor</th>
+                <th style="width:85px;">Unidad</th>
+                <th style="width:180px;">Subsistema</th>
+                <th>Descripción</th>
+              </tr>
+            </thead>
+            <tbody id="paramsTableBody" class="tabular"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Right-Click Map Context Menu -->
+  <div class="map-context-menu" id="mapContextMenu">
+    <div style="padding:5px 10px; font-size:10.5px; color:var(--ink-muted);" class="tabular" id="ctxCoordsLabel">41.2764, 1.9886</div>
+    <div class="ctx-divider"></div>
+    <button class="ctx-item" id="ctxFlyHere"><span>Volar aquí (GoTo)</span></button>
+    <button class="ctx-item" id="ctxAddWp"><span>Añadir waypoint</span></button>
+    <button class="ctx-item" id="ctxSetHome"><span>Fijar Home aquí</span></button>
+    <div class="ctx-divider"></div>
+    <button class="ctx-item" id="ctxCenterHere"><span>Centrar mapa</span></button>
+  </div>
+
+  <div class="toast-stack" id="toastStack"></div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>
