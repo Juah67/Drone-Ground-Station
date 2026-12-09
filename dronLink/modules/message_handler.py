@@ -93,6 +93,7 @@ class MessageHandler:
         # funcion (que podemos llamar callback o handler) que hay que ejecutar cada vez que llega un mensaje de ese tipo
         # la estructura es una lista de tipos de mensajes y para cada tipo de mensaje tenemos una lista de handlers (callbacks)
         self.handlers = {}
+        self.raw_listener = None
         self.lock = threading.Lock()
         self.running = True
         # en esta lista se guardan las peticiones síncronas, es decir, el que pide el mensaje se bloquea hasta
@@ -114,6 +115,12 @@ class MessageHandler:
                 continue
 
             if msg:
+                raw_cb = self.raw_listener
+                if raw_cb is not None:
+                    try:
+                        raw_cb(msg)
+                    except Exception:
+                        pass
                 msg_type = msg.get_type()
 
                 # primero miramos si hay alguna petición síncrona para este mensaje
@@ -136,6 +143,9 @@ class MessageHandler:
                 # ahora atendemos a las peticiones asíncronas fuera del lock
                 for callback in callbacks:
                     callback(msg)
+
+    def set_raw_listener(self, callback):
+        self.raw_listener = callback
 
     def register_handler(self, msg_type, callback):
         with self.lock:

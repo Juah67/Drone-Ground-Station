@@ -11,6 +11,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from backend.mavlink_hub import MavlinkTcpHub
+
 try:
     import winreg
 except Exception:
@@ -734,6 +736,7 @@ class DroneManager:
         self._lock = threading.RLock()
         self.logs: deque = deque(maxlen=250)
         self.sim = InternalDroneSimulator(self._add_log)
+        self.hub = MavlinkTcpHub(host="127.0.0.1", port=5765, log_cb=self._add_log)
         self.dron: Optional[Any] = None
         self.backend_mode: str = "disconnected"  # "disconnected" | "sim" | "mavlink"
         self.connection_string: str = ""
@@ -1068,6 +1071,10 @@ class DroneManager:
         mh.register_handler("MISSION_CURRENT", on_mission_current)
         mh.register_handler("FENCE_STATUS", on_fence_status)
 
+        # Activar Hub MAVLink TCP (127.0.0.1:5765) para compartir el puerto COM con Mission Planner oficial
+        if self.hub.start(dron.vehicle) and hasattr(mh, "set_raw_listener"):
+            mh.set_raw_listener(self.hub.broadcast_message)
+
         # Solicitar explícitamente intervalos de GPS, posición global, actitud y batería (ArduPilot 4.x+)
         intervals = [
             (getattr(mavutil.mavlink, "MAVLINK_MSG_ID_GPS_RAW_INT", 24), 200000),         # 5 Hz
@@ -1108,6 +1115,7 @@ class DroneManager:
                 pass
 
     def disconnect(self) -> Tuple[bool, str]:
+        self.hub.stop()
         with self._lock:
             mode = self.backend_mode
             dron = self.dron
@@ -1253,6 +1261,9 @@ class DroneManager:
                 "currentWp": max(0, mav_extra["current_wp"]),
                 "missionRunning": (d.flightMode == "AUTO"),
                 "fenceBreached": mav_extra["fence_breached"],
+                "hubActive": self.hub.active,
+                "hubPort": self.hub.port if self.hub.active else 0,
+                "hubClients": self.hub.client_count,
                 "logs": logs_copy,
             }
 

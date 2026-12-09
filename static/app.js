@@ -463,6 +463,13 @@ function applyTelemetry(snap) {
   document.getElementById("flightModeBadge").textContent = snap.flightMode;
   document.getElementById("topGpsText").textContent = `${snap.gpsSats} sats · ${snap.gpsFix}`;
   document.getElementById("topBattText").textContent = `${snap.voltage.toFixed(1)}V (${snap.batteryPct}%)`;
+  const hubPill = document.getElementById("hubStatusPill");
+  if (snap.hubActive && snap.hubPort) {
+    hubPill.style.display = "flex";
+    document.getElementById("topHubText").textContent = `:${snap.hubPort} (${snap.hubClients || 0})`;
+  } else {
+    hubPill.style.display = "none";
+  }
 
   const connBtn = document.getElementById("connectBtn");
   if (snap.connected) {
