@@ -2,6 +2,17 @@
 // SASP MISSION PLANNER — FRONTEND AVIONICS ENGINE
 // ============================================================================
 
+let lastMarkerArmed = null;
+
+function escapeHtml(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 const state = {
   mainTab: "flightData",
   telemetry: {
@@ -491,7 +502,14 @@ function applyTelemetry(snap) {
   const hasValidPos = Math.abs(snap.lat) > 0.001 || Math.abs(snap.lon) > 0.001;
   if (hasValidPos) {
     droneMarker.setLatLng([snap.lat, snap.lon]);
-    droneMarker.setIcon(buildDroneDivIcon(snap.heading, snap.armed));
+    const markerEl = droneMarker.getElement();
+    const svgEl = markerEl ? markerEl.querySelector("svg") : null;
+    if (!svgEl || lastMarkerArmed !== snap.armed) {
+      droneMarker.setIcon(buildDroneDivIcon(snap.heading, snap.armed));
+      lastMarkerArmed = snap.armed;
+    } else {
+      svgEl.style.transform = `rotate(${snap.heading}deg)`;
+    }
     if (Math.abs(snap.homeLat) > 0.001 || Math.abs(snap.homeLon) > 0.001) {
       homeMarker.setLatLng([snap.homeLat, snap.homeLon]);
     }
@@ -555,15 +573,17 @@ function applyTelemetry(snap) {
       box.innerHTML = snap.logs
         .map(
           (l) =>
-            `<div class="log-item"><span class="log-ts">[${l.ts}]</span><span class="log-lvl ${l.level}">${l.level}</span><span>${l.text}</span></div>`
+            `<div class="log-item"><span class="log-ts">[${escapeHtml(l.ts)}]</span><span class="log-lvl ${escapeHtml(l.level)}">${escapeHtml(l.level)}</span><span>${escapeHtml(l.text)}</span></div>`
         )
         .join("");
       box.scrollTop = box.scrollHeight;
     }
   }
 
-  renderPFD();
-  renderStripChart();
+  if (state.mainTab === "flightData") {
+    renderPFD();
+    renderStripChart();
+  }
 }
 
 // -------------------- Flight Plan (Waypoints) Engine --------------------
@@ -794,57 +814,63 @@ function renderGeofence() {
 
 // -------------------- Parameters View Engine --------------------
 async function loadParameters() {
-  const q = document.getElementById("paramSearchInput").value.trim();
-  const res = await fetch(
-    `/api/params?search=${encodeURIComponent(q)}&group=${encodeURIComponent(state.paramsGroup)}`
-  );
-  const data = await res.json();
+  try {
+    const q = document.getElementById("paramSearchInput").value.trim();
+    const res = await fetch(
+      `/api/params?search=${encodeURIComponent(q)}&group=${encodeURIComponent(state.paramsGroup)}`
+    );
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
 
-  document.getElementById("paramCountInfo").textContent =
-    `${data.filtered} / ${data.total} parámetros`;
+    document.getElementById("paramCountInfo").textContent =
+      `${data.filtered} / ${data.total} parámetros`;
 
-  // Render groups sidebar
-  const grpList = document.getElementById("paramGroupsList");
-  grpList.innerHTML = "";
-  const allBtn = document.createElement("button");
-  allBtn.className = "group-btn" + (state.paramsGroup === "" ? " active" : "");
-  allBtn.innerHTML = `<span>Todos los parámetros</span><span class="tabular">${data.total}</span>`;
-  allBtn.onclick = () => {
-    state.paramsGroup = "";
-    loadParameters();
-  };
-  grpList.appendChild(allBtn);
-
-  data.groups.forEach((g) => {
-    const b = document.createElement("button");
-    b.className = "group-btn" + (state.paramsGroup === g.name ? " active" : "");
-    b.innerHTML = `<span>${g.name}</span><span class="tabular">${g.count}</span>`;
-    b.onclick = () => {
-      state.paramsGroup = g.name;
+    // Render groups sidebar
+    const grpList = document.getElementById("paramGroupsList");
+    grpList.innerHTML = "";
+    const allBtn = document.createElement("button");
+    allBtn.className = "group-btn" + (state.paramsGroup === "" ? " active" : "");
+    allBtn.innerHTML = `<span>Todos los parámetros</span><span class="tabular">${data.total}</span>`;
+    allBtn.onclick = () => {
+      state.paramsGroup = "";
       loadParameters();
     };
-    grpList.appendChild(b);
-  });
+    grpList.appendChild(allBtn);
 
-  // Render rows
-  const tbody = document.getElementById("paramsTableBody");
-  tbody.innerHTML = data.params
-    .map((p) => {
-      const dirtyVal = state.dirtyParams.has(p.name) ? state.dirtyParams.get(p.name) : p.value;
-      const dirtyCls = state.dirtyParams.has(p.name) ? "param-dirty" : "";
-      return `
-        <tr class="${dirtyCls}">
-          <td><strong style="color:var(--ink);">${p.name}</strong></td>
-          <td>
-            <input type="number" step="any" value="${dirtyVal}" data-param-name="${p.name}" data-orig="${p.value}" />
-          </td>
-          <td style="color:var(--ink-secondary);">${p.unit || "—"}</td>
-          <td style="color:var(--ink-secondary);">${p.group}</td>
-          <td style="color:var(--ink-secondary);">${p.description}</td>
-        </tr>
-      `;
-    })
-    .join("");
+    data.groups.forEach((g) => {
+      const b = document.createElement("button");
+      b.className = "group-btn" + (state.paramsGroup === g.name ? " active" : "");
+      b.innerHTML = `<span>${escapeHtml(g.name)}</span><span class="tabular">${g.count}</span>`;
+      b.onclick = () => {
+        state.paramsGroup = g.name;
+        loadParameters();
+      };
+      grpList.appendChild(b);
+    });
+
+    // Render rows
+    const tbody = document.getElementById("paramsTableBody");
+    tbody.innerHTML = data.params
+      .map((p) => {
+        const dirtyVal = state.dirtyParams.has(p.name) ? state.dirtyParams.get(p.name) : p.value;
+        const dirtyCls = state.dirtyParams.has(p.name) ? "param-dirty" : "";
+        const safeName = escapeHtml(p.name);
+        return `
+          <tr class="${dirtyCls}">
+            <td><strong style="color:var(--ink);">${safeName}</strong></td>
+            <td>
+              <input type="number" step="any" value="${escapeHtml(dirtyVal)}" data-param-name="${safeName}" data-orig="${escapeHtml(p.value)}" />
+            </td>
+            <td style="color:var(--ink-secondary);">${escapeHtml(p.unit || "—")}</td>
+            <td style="color:var(--ink-secondary);">${escapeHtml(p.group)}</td>
+            <td style="color:var(--ink-secondary);">${escapeHtml(p.description)}</td>
+          </tr>
+        `;
+      })
+      .join("");
+  } catch (e) {
+    toast(`Error cargando parámetros: ${e.message}`, true);
+  }
 }
 
 // -------------------- WebSocket Telemetry Connection --------------------
@@ -1065,26 +1091,35 @@ async function bootstrap() {
   });
 
   // Keyboard WASD Flight Control
+  const kbdDirMap = {
+    w: "Forward",
+    s: "Back",
+    a: "Left",
+    d: "Right",
+    x: "Stop",
+    " ": "Up",
+    Shift: "Down",
+  };
   window.addEventListener("keydown", (ev) => {
     if (!document.getElementById("kbdFlightToggle").checked) return;
     if (["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName)) return;
-    const keyMap = {
-      w: "Forward",
-      s: "Back",
-      a: "Left",
-      d: "Right",
-      x: "Stop",
-      " ": "Up",
-      Shift: "Down",
-    };
     const k = ev.key.length === 1 ? ev.key.toLowerCase() : ev.key;
-    if (keyMap[k]) {
+    if (kbdDirMap[k]) {
       ev.preventDefault();
-      sendCmd("go", { direction: keyMap[k] });
-    } else if (k === "q") {
+      if (ev.repeat) return;
+      sendCmd("go", { direction: kbdDirMap[k] });
+    } else if (k === "q" && !ev.repeat) {
       sendCmd("change_heading", { heading: 20, relative: true, dir: -1 });
-    } else if (k === "e") {
+    } else if (k === "e" && !ev.repeat) {
       sendCmd("change_heading", { heading: 20, relative: true, dir: 1 });
+    }
+  });
+  window.addEventListener("keyup", (ev) => {
+    if (!document.getElementById("kbdFlightToggle").checked) return;
+    if (["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName)) return;
+    const k = ev.key.length === 1 ? ev.key.toLowerCase() : ev.key;
+    if (kbdDirMap[k] && kbdDirMap[k] !== "Stop") {
+      sendCmd("go", { direction: "Stop" });
     }
   });
 
@@ -1182,37 +1217,54 @@ async function bootstrap() {
   };
 
   document.getElementById("downloadMissionBtn").onclick = async () => {
-    const r = await (await fetch("/api/mission/download")).json();
-    if (!r.ok) return toast(r.message, true);
-    state.waypoints = r.mission.waypoints || [];
-    if (r.mission.takeOffAlt) document.getElementById("fpDefaultAlt").value = r.mission.takeOffAlt;
-    renderWaypoints();
-    toast(`Misión descargada (${state.waypoints.length} WPs)`);
+    try {
+      const res = await fetch("/api/mission/download");
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const r = await res.json();
+      if (!r.ok) return toast(r.message, true);
+      state.waypoints = r.mission.waypoints || [];
+      if (r.mission.takeOffAlt) document.getElementById("fpDefaultAlt").value = r.mission.takeOffAlt;
+      renderWaypoints();
+      toast(`Misión descargada (${state.waypoints.length} WPs)`);
+    } catch (e) {
+      toast(e.message, true);
+    }
   };
 
   document.getElementById("executeMissionBtn").onclick = async () => {
-    if (state.waypoints.length) {
-      await apiPost("/api/mission/upload", {
+    try {
+      if (state.waypoints.length) {
+        const up = await apiPost("/api/mission/upload", {
+          speed: parseFloat(document.getElementById("fpSpeed").value) || 6,
+          takeOffAlt: parseFloat(document.getElementById("fpDefaultAlt").value) || 15,
+          waypoints: state.waypoints,
+        });
+        if (!up.ok) return toast(up.message, true);
+      }
+      const r = await apiPost("/api/mission/start", { use_flight_plan_exec: false });
+      toast(r.message, !r.ok);
+    } catch (e) {
+      toast(e.message, true);
+    }
+  };
+
+  document.getElementById("exportWpBtn").onclick = async () => {
+    try {
+      const r = await apiPost("/api/mission/export", {
         speed: parseFloat(document.getElementById("fpSpeed").value) || 6,
         takeOffAlt: parseFloat(document.getElementById("fpDefaultAlt").value) || 15,
         waypoints: state.waypoints,
       });
+      const blob = new Blob([r.content], { type: "text/plain" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "mision_sasp.waypoints";
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (e) {
+      toast(e.message, true);
     }
-    const r = await apiPost("/api/mission/start", { use_flight_plan_exec: false });
-    toast(r.message, !r.ok);
-  };
-
-  document.getElementById("exportWpBtn").onclick = async () => {
-    const r = await apiPost("/api/mission/export", {
-      speed: parseFloat(document.getElementById("fpSpeed").value) || 6,
-      takeOffAlt: parseFloat(document.getElementById("fpDefaultAlt").value) || 15,
-      waypoints: state.waypoints,
-    });
-    const blob = new Blob([r.content], { type: "text/plain" });
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = "mision_sasp.waypoints";
-    a.click();
   };
 
   document.getElementById("importWpBtn").onclick = () =>
@@ -1220,17 +1272,21 @@ async function bootstrap() {
   document.getElementById("importWpFile").onchange = async (ev) => {
     const file = ev.target.files[0];
     if (!file) return;
-    const content = await file.text();
     try {
+      const content = await file.text();
       const r = await apiPost("/api/mission/import", { content });
       state.waypoints = r.mission.waypoints || [];
+      if (r.mission.takeOffAlt) document.getElementById("fpDefaultAlt").value = r.mission.takeOffAlt;
       renderWaypoints();
-      if (state.waypoints.length) {
-        map.panTo([state.waypoints[0].lat, state.waypoints[0].lon]);
+      const firstGeo = state.waypoints.find((w) => Math.abs(w.lat || 0) > 0.001 || Math.abs(w.lon || 0) > 0.001);
+      if (firstGeo) {
+        map.panTo([firstGeo.lat, firstGeo.lon]);
       }
       toast(`Importados ${state.waypoints.length} waypoints`);
     } catch (e) {
       toast(e.message, true);
+    } finally {
+      ev.target.value = "";
     }
   };
 
@@ -1275,21 +1331,31 @@ async function bootstrap() {
   };
 
   document.getElementById("uploadFenceBtn").onclick = async () => {
-    const r = await apiPost("/api/geofence/upload", {
-      scenario: state.scenario,
-      max_alt: parseFloat(document.getElementById("fenceMaxAlt").value) || 60,
-      action: document.getElementById("fenceActionSelect").value,
-      enabled: document.getElementById("fenceEnabledChk").checked,
-    });
-    toast(r.message, !r.ok);
+    try {
+      const r = await apiPost("/api/geofence/upload", {
+        scenario: state.scenario,
+        max_alt: parseFloat(document.getElementById("fenceMaxAlt").value) || 60,
+        action: document.getElementById("fenceActionSelect").value,
+        enabled: document.getElementById("fenceEnabledChk").checked,
+      });
+      toast(r.message, !r.ok);
+    } catch (e) {
+      toast(e.message, true);
+    }
   };
 
   document.getElementById("downloadFenceBtn").onclick = async () => {
-    const r = await (await fetch("/api/geofence/download")).json();
-    if (!r.ok) return toast(r.message, true);
-    state.scenario = r.scenario || [];
-    renderGeofence();
-    toast(`Escenario leído (${state.scenario.length} zonas)`);
+    try {
+      const res = await fetch("/api/geofence/download");
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const r = await res.json();
+      if (!r.ok) return toast(r.message, true);
+      state.scenario = r.scenario || [];
+      renderGeofence();
+      toast(`Escenario leído (${state.scenario.length} zonas)`);
+    } catch (e) {
+      toast(e.message, true);
+    }
   };
 
   document.getElementById("clearFenceBtn").onclick = () => {
@@ -1321,14 +1387,18 @@ async function bootstrap() {
 
   document.getElementById("saveParamsBtn").onclick = async () => {
     if (state.dirtyParams.size === 0) return toast("No hay cambios pendientes");
-    const updates = Array.from(state.dirtyParams.entries()).map(([ID, Value]) => ({ ID, Value }));
-    const r = await apiPost("/api/params/update", { updates });
-    if (r.ok) {
-      state.dirtyParams.clear();
-      document.getElementById("dirtyCount").textContent = "0";
-      loadParameters();
+    try {
+      const updates = Array.from(state.dirtyParams.entries()).map(([ID, Value]) => ({ ID, Value }));
+      const r = await apiPost("/api/params/update", { updates });
+      if (r.ok) {
+        state.dirtyParams.clear();
+        document.getElementById("dirtyCount").textContent = "0";
+        loadParameters();
+      }
+      toast(r.message, !r.ok);
+    } catch (e) {
+      toast(e.message, true);
     }
-    toast(r.message, !r.ok);
   };
 
   document.getElementById("importParamBtn").onclick = () =>
@@ -1336,10 +1406,16 @@ async function bootstrap() {
   document.getElementById("importParamFile").onchange = async (ev) => {
     const file = ev.target.files[0];
     if (!file) return;
-    const content = await file.text();
-    const r = await apiPost("/api/params/import", { content });
-    toast(r.message, !r.ok);
-    loadParameters();
+    try {
+      const content = await file.text();
+      const r = await apiPost("/api/params/import", { content });
+      toast(r.message, !r.ok);
+      loadParameters();
+    } catch (e) {
+      toast(e.message, true);
+    } finally {
+      ev.target.value = "";
+    }
   };
 }
 

@@ -73,9 +73,11 @@ async def index():
 
 @app.get("/api/links")
 async def get_links():
+    links = await asyncio.to_thread(manager.list_available_links)
+    scenarios = await asyncio.to_thread(manager.list_saved_scenarios)
     return {
-        "links": manager.list_available_links(),
-        "scenarios": manager.list_saved_scenarios(),
+        "links": links,
+        "scenarios": scenarios,
     }
 
 
@@ -161,7 +163,7 @@ async def api_geofence_download():
 
 @app.get("/api/params")
 async def api_get_params(search: str = Query(""), group: str = Query("")):
-    return manager.get_parameters_list(search=search, group=group)
+    return await asyncio.to_thread(manager.get_parameters_list, search, group)
 
 
 @app.post("/api/params/update")
@@ -172,7 +174,7 @@ async def api_update_params(req: ParamsUpdateRequest):
 
 @app.post("/api/params/import")
 async def api_import_params(req: ParamsImportRequest):
-    count = manager.import_param_text(req.content, log_event=True)
+    count = await asyncio.to_thread(manager.import_param_text, req.content, True)
     return {"ok": True, "count": count, "message": f"Importados {count} parámetros"}
 
 

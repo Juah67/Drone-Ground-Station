@@ -16,14 +16,14 @@ try:
 except Exception:
     winreg = None
 
-# Añadir BASE_DIR (dronLink incluido) y fallback MP/1 al path
+# Añadir BASE_DIR (dronLink incluido) primero, con fallback a MP/1 solo si no existe dronLink local
 BASE_DIR = Path(__file__).resolve().parent.parent
 SASP_DIR = BASE_DIR.parent.parent
 MP1_DIR = BASE_DIR.parent / "1"
-if MP1_DIR.exists() and str(MP1_DIR) not in sys.path:
-    sys.path.insert(0, str(MP1_DIR))
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
+if not (BASE_DIR / "dronLink").exists() and MP1_DIR.exists() and str(MP1_DIR) not in sys.path:
+    sys.path.append(str(MP1_DIR))
 
 try:
     from dronLink.Dron import Dron
@@ -304,6 +304,13 @@ class InternalDroneSimulator:
     def set_mode(self, mode: str) -> Tuple[bool, str]:
         mode = mode.upper()
         with self._lock:
+            if mode == "AUTO":
+                if not self.mission.get("waypoints"):
+                    return False, "No hay waypoints cargados para modo AUTO"
+                self.flight_mode = mode
+                self._start_mission_locked()
+                self.log("MODE", f"Modo de vuelo cambiado a {mode}")
+                return True, f"Modo {mode} activo"
             self.flight_mode = mode
             if mode == "RTL" and self.armed and self.alt > 0.3:
                 self.state = "returning"
@@ -321,11 +328,6 @@ class InternalDroneSimulator:
                 self.mission_running = False
                 self.target_pos = None
                 self.target_alt = self.alt
-            elif mode == "AUTO":
-                if self.mission.get("waypoints"):
-                    self._start_mission_locked()
-                else:
-                    return False, "No hay waypoints cargados para modo AUTO"
         self.log("MODE", f"Modo de vuelo cambiado a {mode}")
         return True, f"Modo {mode} activo"
 
@@ -460,12 +462,12 @@ class InternalDroneSimulator:
             self.target_pos = None
             self.log("MISSION", f"WP #{self.current_wp_idx + 1}: Giro relativo {angle:.0f}°")
         elif cmd == "RTL":
+            self.log("MISSION", f"WP #{self.current_wp_idx + 1}: Comando RTL")
             self.mission_running = False
             self.current_wp_idx = -1
             self.flight_mode = "RTL"
             self.state = "returning"
             self.target_pos = (self.home_lat, self.home_lon, max(self.alt, 10.0))
-            self.log("MISSION", f"WP #{self.current_wp_idx + 1}: Comando RTL")
         elif cmd == "LAND":
             self.mission_running = False
             self.current_wp_idx = -1
@@ -662,12 +664,14 @@ class InternalDroneSimulator:
                             self.mission_running = False
                             self.target_pos = (self.home_lat, self.home_lon, max(self.alt, 10.0))
                         elif self.fence_action == "BRAKE":
-                            self.vx = 0.0
-                            self.vy = 0.0
-                            self.pad_active = False
-                            self.target_pos = None
-                            next_lat, next_lon = self.lat, self.lon
-                            next_alt = min(next_alt, self.fence_max_alt)
+                            # Solo bloquea si está intentando cruzar desde dentro hacia fuera
+                            if not self._check_geofence(self.lat, self.lon, self.alt):
+                                self.vx = 0.0
+                                self.vy = 0.0
+                                self.pad_active = False
+                                self.target_pos = None
+                                next_lat, next_lon = self.lat, self.lon
+                                next_alt = min(next_alt, self.fence_max_alt)
                     else:
                         self.fence_breached = False
 
@@ -710,6 +714,7 @@ class DroneManager:
     """Gestor unificado de Estación de Tierra: soporta dronLink (MAVLink/SITL/Serie) y Simulador Interno."""
 
     def __init__(self):
+        self._lock = threading.RLock()
         self.logs: deque = deque(maxlen=250)
         self.sim = InternalDroneSimulator(self._add_log)
         self.dron: Optional[Any] = None
@@ -717,6 +722,7 @@ class DroneManager:
         self.connection_string: str = ""
         self.baud: int = 115200
         self.connected_since: Optional[float] = None
+        self._last_mission: Dict[str, Any] = {"speed": 5.0, "takeOffAlt": 10.0, "waypoints": []}
 
         # Estado extra capturado de mensajes MAVLink crudos cuando usamos dronLink
         self._mav_extra: Dict[str, Any] = {}
@@ -756,6 +762,8 @@ class DroneManager:
             "home_lon": None,
             "current_wp": -1,
             "fence_breached": False,
+            "armed": None,
+            "last_heartbeat": None,
         }
 
     def _select_best_gps(self) -> Dict[str, Any]:
@@ -885,7 +893,7 @@ class DroneManager:
                 try:
                     with socket.create_connection((host, int(port_str)), timeout=2.5):
                         pass
-                except OSError:
+                except (ValueError, OSError):
                     msg = (
                         f"No hay respuesta en {connection_string}. "
                         "Asegúrate de tener abierto el simulador SITL o elige 'SIMULADOR INTERNO' arriba a la derecha."
@@ -893,29 +901,42 @@ class DroneManager:
                     self._add_log("ERROR", msg)
                     return False, msg
 
+        dron = None
         try:
             self._add_log("INFO", f"Abriendo enlace MAVLink en {connection_string} @ {baud}...")
             dron = Dron(verbose=False)
             dron.connect(connection_string, int(baud), freq=10, blocking=True)
-            self.dron = dron
-            self.backend_mode = "mavlink"
-            self.connection_string = connection_string
-            self.baud = int(baud)
-            self.connected_since = time.time()
+            with self._lock:
+                self.dron = dron
+                self.backend_mode = "mavlink"
+                self.connection_string = connection_string
+                self.baud = int(baud)
+                self.connected_since = time.time()
+                self._reset_mav_extra()
+                self._mav_extra["last_heartbeat"] = time.time()
 
-            # Sincronizar parámetros leídos por dronLink
-            if getattr(dron, "parametros", None):
-                for k, info in dron.parametros.items():
-                    if isinstance(info, dict) and "value" in info:
-                        self.params_db[k] = float(info["value"])
+                # Sincronizar parámetros leídos por dronLink
+                if getattr(dron, "parametros", None):
+                    for k, info in dron.parametros.items():
+                        if isinstance(info, dict) and "value" in info:
+                            self.params_db[k] = float(info["value"])
 
             # Registrar handlers MAVLink adicionales para Horizonte Artificial (ATTITUDE), VFR_HUD, GPS y STATUSTEXT
             self._register_mavlink_handlers(dron)
             self._add_log("INFO", f"Enlace MAVLink establecido con éxito ({len(self.params_db)} parámetros sincronizados)")
             return True, f"Conectado a {connection_string}"
         except Exception as exc:
-            self.dron = None
-            self.backend_mode = "disconnected"
+            if dron is not None:
+                try:
+                    if getattr(dron, "message_handler", None):
+                        dron.message_handler.stop()
+                    if getattr(dron, "vehicle", None):
+                        dron.vehicle.close()
+                except Exception:
+                    pass
+            with self._lock:
+                self.dron = None
+                self.backend_mode = "disconnected"
             err_msg = f"Error al conectar con {connection_string}: {exc}"
             self._add_log("ERROR", err_msg)
             return False, err_msg
@@ -989,8 +1010,17 @@ class DroneManager:
             self._mav_extra["current_wp"] = int(getattr(msg, "seq", 0))
 
         def on_fence_status(msg):
-            self._mav_extra["fence_breached"] = bool(getattr(msg, "breach_status", 0))
+            with self._lock:
+                self._mav_extra["fence_breached"] = bool(getattr(msg, "breach_status", 0))
 
+        def on_heartbeat(msg):
+            base_mode = int(getattr(msg, "base_mode", 0) or 0)
+            armed_flag = bool(base_mode & getattr(mavutil.mavlink, "MAV_MODE_FLAG_SAFETY_ARMED", 128))
+            with self._lock:
+                self._mav_extra["armed"] = armed_flag
+                self._mav_extra["last_heartbeat"] = time.time()
+
+        mh.register_handler("HEARTBEAT", on_heartbeat)
         mh.register_handler("ATTITUDE", on_attitude)
         mh.register_handler("VFR_HUD", on_vfr)
         mh.register_handler("GPS_RAW_INT", on_gps)
@@ -1039,26 +1069,30 @@ class DroneManager:
                 pass
 
     def disconnect(self) -> Tuple[bool, str]:
-        if self.backend_mode == "sim":
+        with self._lock:
+            mode = self.backend_mode
+            dron = self.dron
+            self.dron = None
+            self.backend_mode = "disconnected"
+            self.connection_string = ""
+            self.connected_since = None
+
+        if mode == "sim":
             self.sim.stop()
-        elif self.backend_mode == "mavlink" and self.dron is not None:
+        elif mode == "mavlink" and dron is not None:
             try:
-                self.dron.state = "connected"
-                self.dron.disconnect()
+                dron.state = "connected"
+                dron.disconnect()
             except Exception:
                 try:
-                    if getattr(self.dron, "message_handler", None):
-                        self.dron.message_handler.stop()
-                    if getattr(self.dron, "vehicle", None):
-                        self.dron.vehicle.close()
+                    if getattr(dron, "message_handler", None):
+                        dron.message_handler.stop()
+                    if getattr(dron, "vehicle", None):
+                        dron.vehicle.close()
                 except Exception:
                     pass
-            self.dron = None
             self._add_log("INFO", "Enlace MAVLink cerrado")
 
-        self.backend_mode = "disconnected"
-        self.connection_string = ""
-        self.connected_since = None
         return True, "Desconectado"
 
     def get_telemetry_snapshot(self) -> Dict[str, Any]:
@@ -1066,74 +1100,87 @@ class DroneManager:
 
         if self.backend_mode == "sim":
             s = self.sim
-            dist_home = haversine_m(s.lat, s.lon, s.home_lat, s.home_lon)
-            gs = math.hypot(s.vx, s.vy)
-            climb = -s.vz
-            throttle = 0
-            if s.armed:
-                throttle = int(max(12, min(95, 48 + climb * 10 + gs * 2.2)))
-            return {
-                "connected": True,
-                "backend": "sim",
-                "link": self.connection_string,
-                "uptime": uptime,
-                "state": s.state,
-                "armed": s.armed,
-                "flightMode": s.flight_mode,
-                "lat": round(s.lat, 7),
-                "lon": round(s.lon, 7),
-                "alt": round(s.alt, 2),
-                "altMsl": round(s.home_alt_msl + s.alt, 2),
-                "homeLat": round(s.home_lat, 7),
-                "homeLon": round(s.home_lon, 7),
-                "distToHome": round(dist_home, 1),
-                "groundSpeed": round(gs, 2),
-                "airSpeed": round(gs * 1.03, 2),
-                "climbRate": round(climb, 2),
-                "heading": round(s.yaw % 360.0, 1),
-                "pitch": round(s.pitch, 2),
-                "roll": round(s.roll, 2),
-                "throttle": throttle,
-                "voltage": round(s.voltage, 2),
-                "current": round(s.current, 2),
-                "batteryPct": round(s.battery_pct, 0),
-                "mahUsed": round(s.mah_used, 0),
-                "gpsSats": 14,
-                "gpsFix": "3D DGPS",
-                "hdop": 0.68,
-                "ekfOk": True,
-                "headingLocked": s.heading_locked,
-                "navSpeed": round(s.nav_speed, 1),
-                "currentWp": s.current_wp_idx + 1 if s.mission_running and s.current_wp_idx >= 0 else 0,
-                "missionRunning": s.mission_running,
-                "fenceBreached": s.fence_breached,
-                "logs": list(self.logs)[-40:],
-            }
+            with s._lock:
+                dist_home = haversine_m(s.lat, s.lon, s.home_lat, s.home_lon)
+                gs = math.hypot(s.vx, s.vy)
+                climb = -s.vz
+                throttle = 0
+                if s.armed:
+                    throttle = int(max(12, min(95, 48 + climb * 10 + gs * 2.2)))
+                snap = {
+                    "connected": True,
+                    "backend": "sim",
+                    "link": self.connection_string,
+                    "uptime": uptime,
+                    "state": s.state,
+                    "armed": s.armed,
+                    "flightMode": s.flight_mode,
+                    "lat": round(s.lat, 7),
+                    "lon": round(s.lon, 7),
+                    "alt": round(s.alt, 2),
+                    "altMsl": round(s.home_alt_msl + s.alt, 2),
+                    "homeLat": round(s.home_lat, 7),
+                    "homeLon": round(s.home_lon, 7),
+                    "distToHome": round(dist_home, 1),
+                    "groundSpeed": round(gs, 2),
+                    "airSpeed": round(gs * 1.03, 2),
+                    "climbRate": round(climb, 2),
+                    "heading": round(s.yaw % 360.0, 1),
+                    "pitch": round(s.pitch, 2),
+                    "roll": round(s.roll, 2),
+                    "throttle": throttle,
+                    "voltage": round(s.voltage, 2),
+                    "current": round(s.current, 2),
+                    "batteryPct": round(s.battery_pct, 0),
+                    "mahUsed": round(s.mah_used, 0),
+                    "gpsSats": 14,
+                    "gpsFix": "3D DGPS",
+                    "hdop": 0.68,
+                    "ekfOk": True,
+                    "headingLocked": s.heading_locked,
+                    "navSpeed": round(s.nav_speed, 1),
+                    "currentWp": s.current_wp_idx + 1 if s.mission_running and s.current_wp_idx >= 0 else 0,
+                    "missionRunning": s.mission_running,
+                    "fenceBreached": s.fence_breached,
+                }
+            with self._lock:
+                snap["logs"] = list(self.logs)[-40:]
+            return snap
 
-        if self.backend_mode == "mavlink" and self.dron is not None:
+        with self._lock:
+            mode = self.backend_mode
             d = self.dron
+            mav_extra = dict(self._mav_extra)
+            logs_copy = list(self.logs)[-40:]
+
+        if mode == "mavlink" and d is not None:
             best_gps = self._select_best_gps()
             lat = float(d.lat or 0.0)
             lon = float(d.lon or 0.0)
             if abs(lat) <= 0.001 and abs(lon) <= 0.001:
                 lat = float(best_gps["lat"] or 0.0)
                 lon = float(best_gps["lon"] or 0.0)
-            if (abs(lat) > 0.001 or abs(lon) > 0.001) and self._mav_extra["home_lat"] is None:
-                self._mav_extra["home_lat"] = lat
-                self._mav_extra["home_lon"] = lon
-            h_lat = self._mav_extra["home_lat"] or lat
-            h_lon = self._mav_extra["home_lon"] or lon
+            if (abs(lat) > 0.001 or abs(lon) > 0.001) and mav_extra["home_lat"] is None:
+                with self._lock:
+                    self._mav_extra["home_lat"] = lat
+                    self._mav_extra["home_lon"] = lon
+                mav_extra["home_lat"] = lat
+                mav_extra["home_lon"] = lon
+            h_lat = mav_extra["home_lat"] or lat
+            h_lon = mav_extra["home_lon"] or lon
             dist_home = haversine_m(lat, lon, h_lat, h_lon) if ((abs(lat) > 0.001 or abs(lon) > 0.001) and (abs(h_lat) > 0.001 or abs(h_lon) > 0.001)) else 0.0
-            armed = d.state in ("armed", "takingOff", "flying", "returning", "landing")
+            armed = bool(mav_extra["armed"]) if mav_extra["armed"] is not None else (d.state in ("armed", "takingOff", "flying", "returning", "landing"))
+            last_hb = mav_extra.get("last_heartbeat")
+            link_alive = (time.time() - last_hb) < 5.0 if last_hb is not None else True
             fix_map = {0: "No GPS", 1: "Sin Fix", 2: "2D Fix", 3: "3D Fix", 4: "DGPS", 5: "RTK Float", 6: "RTK Fixed"}
-            hdg = float(d.heading) if d.heading is not None else self._mav_extra["yaw"]
+            hdg = float(d.heading) if d.heading is not None else mav_extra["yaw"]
             gs = float(d.groundSpeed or 0.0)
             if gs == 0.0 and best_gps["ground_speed"] > 0.0:
                 gs = best_gps["ground_speed"]
             alt_rel = float(d.alt or 0.0)
             alt_msl = best_gps["alt_msl"] if best_gps["alt_msl"] != 0.0 else (alt_rel + 12.0)
             return {
-                "connected": True,
+                "connected": link_alive,
                 "backend": "mavlink",
                 "link": self.connection_string,
                 "uptime": uptime,
@@ -1148,12 +1195,12 @@ class DroneManager:
                 "homeLon": round(h_lon, 7),
                 "distToHome": round(dist_home, 1),
                 "groundSpeed": round(gs, 2),
-                "airSpeed": round(float(self._mav_extra["airspeed"] or gs), 2),
-                "climbRate": round(float(self._mav_extra["climb"]), 2),
+                "airSpeed": round(float(mav_extra["airspeed"] or gs), 2),
+                "climbRate": round(float(mav_extra["climb"]), 2),
                 "heading": round(hdg % 360.0, 1),
-                "pitch": round(float(self._mav_extra["pitch"]), 2),
-                "roll": round(float(self._mav_extra["roll"]), 2),
-                "throttle": int(self._mav_extra["throttle"]),
+                "pitch": round(float(mav_extra["pitch"]), 2),
+                "roll": round(float(mav_extra["roll"]), 2),
+                "throttle": int(mav_extra["throttle"]),
                 "voltage": round(float(d.voltage_battery or 0.0), 2),
                 "current": round(float(d.current_battery or 0.0), 2),
                 "batteryPct": max(0, int(d.battery_remaining or 0)),
@@ -1164,10 +1211,10 @@ class DroneManager:
                 "ekfOk": True,
                 "headingLocked": False,
                 "navSpeed": round(float(d.navSpeed or 1.0), 1),
-                "currentWp": max(0, self._mav_extra["current_wp"]),
+                "currentWp": max(0, mav_extra["current_wp"]),
                 "missionRunning": (d.flightMode == "AUTO"),
-                "fenceBreached": self._mav_extra["fence_breached"],
-                "logs": list(self.logs)[-40:],
+                "fenceBreached": mav_extra["fence_breached"],
+                "logs": logs_copy,
             }
 
         # Desconectado: mostrar vista previa estática centrada en EETAC
@@ -1280,19 +1327,19 @@ class DroneManager:
                     d.vehicle.target_system, d.vehicle.target_component,
                     mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 0, 0, force, 0, 0, 0, 0, 0,
                 )
-                d.state = "connected"
                 self._add_log("INFO", "Orden de desarmado enviada")
                 return True, "Orden de desarmado enviada"
             if action == "takeoff":
-                alt = float(payload.get("alt", 5.0))
+                alt = int(round(max(1.0, min(120.0, float(payload.get("alt", 5.0))))))
                 if d.state == "connected":
                     def _after_arm():
                         d.takeOff(alt, blocking=False, callback=lambda: self._add_log("INFO", f"En el aire a {alt}m"))
-                    d.arm(blocking=False, callback=_after_arm)
-                    self._add_log("CMD", f"Armando y despegando a {alt:.1f} m...")
-                    return True, f"Armando y despegando a {alt:.1f} m"
+                    if not d.arm(blocking=False, callback=_after_arm):
+                        return False, "No se pudo iniciar el armado previo al despegue"
+                    self._add_log("CMD", f"Armando y despegando a {alt} m...")
+                    return True, f"Armando y despegando a {alt} m"
                 ok = d.takeOff(alt, blocking=False, callback=lambda: self._add_log("INFO", f"En el aire a {alt}m"))
-                return (True, f"Despegando a {alt:.1f} m...") if ok else (False, f"Estado actual incompatible: {d.state}")
+                return (True, f"Despegando a {alt} m...") if ok else (False, f"Estado actual incompatible: {d.state}")
             if action == "land":
                 ok = d.land(blocking=False, callback=lambda: self._add_log("INFO", "Aterrizaje completado"))
                 return (True, "Aterrizando...") if ok else (False, "El dron no está en vuelo")
@@ -1317,14 +1364,14 @@ class DroneManager:
                 self._add_log("NAV", f"Navegación: {direction}")
                 return True, f"Dirección: {direction}"
             if action == "set_speed":
-                spd = float(payload.get("speed", 5.0))
+                spd = max(0.5, float(payload.get("speed", 5.0)))
                 threading.Thread(target=d.changeNavSpeed, args=(spd,), daemon=True).start()
                 self._add_log("CMD", f"Velocidad de navegación: {spd:.1f} m/s")
                 return True, f"Velocidad: {spd:.1f} m/s"
             if action == "change_altitude":
-                alt = float(payload.get("alt", 10.0))
+                alt = int(round(max(1.0, min(120.0, float(payload.get("alt", 10.0))))))
                 ok = d.change_altitude(alt, blocking=False, callback=lambda: self._add_log("INFO", f"Altitud {alt}m alcanzada"))
-                return (True, f"Cambiando altitud a {alt:.1f} m") if ok else (False, "El dron debe estar volando")
+                return (True, f"Cambiando altitud a {alt} m") if ok else (False, "El dron debe estar volando")
             if action == "change_heading":
                 deg = float(payload.get("heading", 0.0))
                 if payload.get("relative"):
@@ -1354,6 +1401,7 @@ class DroneManager:
         if self.backend_mode == "disconnected":
             return False, "Conecta con el dron antes de subir una misión"
 
+        self._last_mission = mission
         if self.backend_mode == "sim":
             self.sim.mission = mission
             n = len(mission.get("waypoints", []))
@@ -1366,6 +1414,7 @@ class DroneManager:
             "takeOffAlt": float(mission.get("takeOffAlt", 10.0)),
             "waypoints": [],
         }
+        skipped = 0
         for wp in mission.get("waypoints", []):
             cmd = wp.get("cmd", "WAYPOINT")
             if cmd == "CONDITION_YAW":
@@ -1376,23 +1425,42 @@ class DroneManager:
                     "lon": float(wp["lon"]),
                     "alt": float(wp.get("alt", dl_mission["takeOffAlt"])),
                 })
+            else:
+                skipped += 1
 
-        self.dron.uploadMission(
-            dl_mission,
-            blocking=False,
-            callback=lambda: self._add_log("MISSION", "Misión subida correctamente al autopiloto vía MAVLink"),
-        )
-        return True, "Subiendo misión al autopiloto..."
+        self.dron.uploadMission(dl_mission, blocking=True)
+        msg = f"Misión subida al autopiloto ({len(dl_mission['waypoints'])} waypoints)"
+        if skipped:
+            msg += f" — {skipped} comando(s) RTL/LAND finales gestionados automáticamente por ArduPilot"
+        self._add_log("MISSION", msg)
+        return True, msg
 
     def download_mission(self) -> Tuple[bool, Any]:
         if self.backend_mode == "disconnected":
             return False, "Sin conexión activa"
         if self.backend_mode == "sim":
             return True, self.sim.mission
-        mission = self.dron.getMission(blocking=True)
-        if not mission:
+        raw = self.dron.getMission(blocking=True)
+        if not raw:
             return True, {"speed": 5.0, "takeOffAlt": 10.0, "waypoints": []}
-        self._add_log("MISSION", f"Misión leída del autopiloto ({len(mission.get('waypoints', []))} WPs)")
+        tk_alt = float(raw.get("takeOffAlt", 10.0))
+        norm_wps = []
+        for wp in raw.get("waypoints", []):
+            if "rotAbs" in wp:
+                norm_wps.append({"cmd": "CONDITION_YAW", "lat": 0.0, "lon": 0.0, "alt": tk_alt, "delay": 0.0, "param1": float(wp["rotAbs"])})
+            elif "rotRel" in wp:
+                norm_wps.append({"cmd": "CONDITION_YAW", "lat": 0.0, "lon": 0.0, "alt": tk_alt, "delay": 0.0, "param1": float(wp["rotRel"])})
+            else:
+                norm_wps.append({
+                    "cmd": "WAYPOINT",
+                    "lat": float(wp.get("lat", 0.0)),
+                    "lon": float(wp.get("lon", 0.0)),
+                    "alt": float(wp.get("alt", tk_alt)),
+                    "delay": 0.0,
+                    "param1": 0.0,
+                })
+        mission = {"speed": float(raw.get("speed", 5.0)), "takeOffAlt": tk_alt, "waypoints": norm_wps}
+        self._add_log("MISSION", f"Misión leída del autopiloto ({len(norm_wps)} WPs)")
         return True, mission
 
     def start_mission(self, use_flight_plan_exec: bool = False) -> Tuple[bool, str]:
@@ -1400,9 +1468,9 @@ class DroneManager:
             return False, "Sin conexión activa"
         if self.backend_mode == "sim":
             return self.sim.start_mission()
-        if use_flight_plan_exec and self.sim.mission.get("waypoints"):
+        if use_flight_plan_exec and self._last_mission.get("waypoints"):
             self.dron.executeFlightPlan(
-                self.sim.mission,
+                self._last_mission,
                 blocking=False,
                 inWaypoint=lambda idx, wp: self._add_log("MISSION", f"Alcanzado WP #{idx + 1}"),
                 callback=lambda: self._add_log("MISSION", "Plan de vuelo finalizado"),
@@ -1450,7 +1518,8 @@ class DroneManager:
         takeoff_alt = 10.0
         wps = []
         code_names = {16: "WAYPOINT", 19: "LOITER_TIME", 20: "RTL", 21: "LAND", 115: "CONDITION_YAW"}
-        for ln in lines[1:] if lines[0].startswith("QGC WPL") else lines:
+        data_lines = lines[1:] if lines[0].startswith("QGC WPL") else lines
+        for idx, ln in enumerate(data_lines):
             parts = ln.split()
             if len(parts) < 11:
                 continue
@@ -1464,7 +1533,7 @@ class DroneManager:
                 continue
             if cmd == 22:
                 takeoff_alt = alt if alt > 0 else 10.0
-            elif cmd == 20 and seq == len(lines) - 2:
+            elif cmd == 20 and idx == len(data_lines) - 1 and lat == 0.0 and lon == 0.0:
                 continue  # RTL automático final
             else:
                 wps.append({
@@ -1494,6 +1563,13 @@ class DroneManager:
         if not scenario:
             return False, "Añade al menos un polígono o círculo de inclusión"
 
+        fence_action_map = {"REPORT": 0, "RTL": 1, "LAND": 2, "BRAKE": 3}
+        fence_params = [
+            {"ID": "FENCE_ENABLE", "Value": 1.0 if enabled else 0.0},
+            {"ID": "FENCE_ACTION", "Value": float(fence_action_map.get(action.upper(), 1))},
+            {"ID": "FENCE_ALT_MAX", "Value": float(max_alt)},
+        ]
+        self.dron.setParams(fence_params, blocking=False)
         self.dron.setScenario(
             scenario,
             blocking=False,
@@ -1516,8 +1592,9 @@ class DroneManager:
         items = []
         groups_count: Dict[str, int] = {}
 
-        for name in sorted(self.params_db.keys()):
-            val = self.params_db[name]
+        with self._lock:
+            params_snapshot = sorted(self.params_db.items())
+        for name, val in params_snapshot:
             grp = classify_param_group(name)
             groups_count[grp] = groups_count.get(grp, 0) + 1
             unit = PARAM_DESCRIPTIONS[name][1] if name in PARAM_DESCRIPTIONS else ""
@@ -1548,19 +1625,20 @@ class DroneManager:
             return False, "No hay cambios para escribir"
 
         applied = []
-        for item in updates:
-            pid = str(item["ID"]).strip()
-            val = float(item["Value"])
-            self.params_db[pid] = val
-            applied.append({"ID": pid, "Value": val})
+        with self._lock:
+            for item in updates:
+                pid = str(item["ID"]).strip()
+                val = float(item["Value"])
+                self.params_db[pid] = val
+                applied.append({"ID": pid, "Value": val})
 
-            # Reflejar parámetros clave en el simulador en vivo
-            if pid in ("WPNAV_SPEED", "WP_SPD"):
-                self.sim.nav_speed = max(0.5, val / 100.0)
-            elif pid == "FENCE_ALT_MAX":
-                self.sim.fence_max_alt = max(5.0, val)
-            elif pid == "FENCE_ENABLE":
-                self.sim.fence_enabled = bool(int(val))
+                # Reflejar parámetros clave en el simulador en vivo
+                if pid in ("WPNAV_SPEED", "WP_SPD"):
+                    self.sim.nav_speed = max(0.5, val / 100.0)
+                elif pid == "FENCE_ALT_MAX":
+                    self.sim.fence_max_alt = max(5.0, val)
+                elif pid == "FENCE_ENABLE":
+                    self.sim.fence_enabled = bool(int(val))
 
         if self.backend_mode == "mavlink" and self.dron is not None:
             self.dron.setParams(
@@ -1575,28 +1653,35 @@ class DroneManager:
 
     def import_param_text(self, text: str, log_event: bool = True) -> int:
         count = 0
-        for raw_line in text.splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#"):
-                continue
-            sep = "," if "," in line else None
-            parts = line.split(sep) if sep else line.split()
-            if len(parts) >= 2:
-                name = parts[0].strip()
-                try:
-                    val = float(parts[1].strip())
-                    self.params_db[name] = val
-                    count += 1
-                except ValueError:
+        imported: List[Dict[str, Any]] = []
+        with self._lock:
+            for raw_line in text.splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
                     continue
+                sep = "," if "," in line else None
+                parts = line.split(sep) if sep else line.split()
+                if len(parts) >= 2:
+                    name = parts[0].strip()
+                    try:
+                        val = float(parts[1].strip())
+                        self.params_db[name] = val
+                        imported.append({"ID": name, "Value": val})
+                        count += 1
+                    except ValueError:
+                        continue
+        if count > 0 and self.backend_mode == "mavlink" and self.dron is not None:
+            self.dron.setParams(imported, blocking=False)
         if log_event:
             self._add_log("PARAM", f"Importados {count} parámetros desde archivo .param")
         return count
 
     def export_param_text(self) -> str:
         header = f"# SASP Mission Planner Parameter File\n# Exported: {datetime.now().isoformat(timespec='seconds')}\n"
+        with self._lock:
+            items = sorted(self.params_db.items())
         body = "\n".join(
             f"{k},{int(v) if float(v).is_integer() else round(float(v), 6)}"
-            for k, v in sorted(self.params_db.items())
+            for k, v in items
         )
         return header + body + "\n"

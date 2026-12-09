@@ -105,17 +105,20 @@ class MessageHandler:
 
     def _message_loop(self):
         while self.running:
-            # espero un mensaje. Este es el único punto en el que espermos un mensaje
-            #msg = self.vehicle.recv_match(blocking=True, timeout=3)
-            msg = self.vehicle.recv_match(blocking=True)
+            # espero un mensaje con timeout para que stop() no haga deadlock al cerrar
+            try:
+                msg = self.vehicle.recv_match(blocking=True, timeout=0.5)
+            except Exception:
+                if not self.running:
+                    break
+                continue
 
             if msg:
                 msg_type = msg.get_type()
 
                 # primero miramos si hay alguna petición síncrona para este mensaje
                 with self.lock:
-                    sendMessage = False
-                    for waiting in self.waiting_threads:
+                    for waiting in list(self.waiting_threads):
                         if waiting['msg_type'] == msg_type:
                             if not waiting['condition']:
                                 sendMessage = True
@@ -127,16 +130,12 @@ class MessageHandler:
                             # le pasamos el mensaje
                             if sendMessage:
                                 waiting['queue'].put(msg)
-                                # y lo quitamos de la cola porque ya ha sido atendido
-                                #self.waiting_threads.remove(waiting)
                                 break
+                    callbacks = list(self.handlers.get(msg_type, ()))
 
-                # ahora atendemos a las peticiones asíncronas
-                if msg_type in self.handlers:
-                    # vemos si este tipo de mensaje está en la lista de handlers
-                    for callback in self.handlers[msg_type]:
-                        # Ejecutamos todos los handlers asociados a este tipo de mensaje
-                        callback(msg)
+                # ahora atendemos a las peticiones asíncronas fuera del lock
+                for callback in callbacks:
+                    callback(msg)
 
     def register_handler(self, msg_type, callback):
         with self.lock:
@@ -180,7 +179,9 @@ class MessageHandler:
                 # si ha pasado el timeout retorno un mensaje vacio
                 msg = None
             # elimino el registro del handler porque ya ha sido resuelto
-            self.waiting_threads.remove(waiting)
+            with self.lock:
+                if waiting in self.waiting_threads:
+                    self.waiting_threads.remove(waiting)
             return msg
         else:
             # si no tengo que esperar devuelvo la estructura de datos que se necesitará para esperar más adelante
@@ -196,7 +197,9 @@ class MessageHandler:
         except queue.Empty:
             # si ha pasado el timeout retorno un mensaje vacio
             msg = None
-        self.waiting_threads.remove(waiting)
+        with self.lock:
+            if waiting in self.waiting_threads:
+                self.waiting_threads.remove(waiting)
         return msg
 
     def wait_for_message2(self, msg_type, condition=None, params= None, timeout=None):
@@ -223,9 +226,12 @@ class MessageHandler:
             # si ha pasado el timeout retorno un mensaje vacio
             print ('la cola esta vacia')
             msg = None
-        self.waiting_threads.remove(waiting)
+        with self.lock:
+            if waiting in self.waiting_threads:
+                self.waiting_threads.remove(waiting)
         return msg
 
     def stop(self):
         self.running = False
-        self.thread.join()
+        if self.thread.is_alive():
+            self.thread.join(timeout=2.0)

@@ -6,7 +6,7 @@ from backend.drone_manager import DRONLINK_AVAILABLE
 
 
 def run_tests():
-    assert DRONLINK_AVAILABLE, "dronLink should be importable from MP/1"
+    assert DRONLINK_AVAILABLE, "dronLink should be importable"
     client = TestClient(gcs_app.app)
 
     # 1. Static UI assets
@@ -83,6 +83,73 @@ def run_tests():
     print("[OK] Planificador de Misión (.waypoints QGC WPL 110) y Geofence EETAC verificados")
 
     client.post("/api/disconnect")
+
+    # 8. Malformed TCP port returns clean error instead of HTTP 500
+    r_malformed = client.post("/api/connect", json={"connection_string": "tcp:127.0.0.1:notaport", "baud": 115200}).json()
+    assert r_malformed["ok"] is False
+    print("[OK] Puerto TCP malformado manejado sin excepción")
+
+    # 9. Mocked MAVLink / dronLink unit checks (int alt, mission normalization, fence params)
+    from types import SimpleNamespace
+    from dronLink.modules.dron_takeOff import _checkAltitudeReached
+
+    assert _checkAltitudeReached(None, SimpleNamespace(relative_alt=6000), 6.0) is True
+    assert _checkAltitudeReached(None, SimpleNamespace(relative_alt=2000), 6.0) is False
+
+    calls = {"takeOff": [], "change_altitude": [], "setParams": [], "uploadMission": []}
+
+    class FakeDron:
+        state = "flying"
+        alt = 5.0
+        lat = 41.2764
+        lon = 1.9886
+        heading = 90.0
+        groundSpeed = 0.0
+        voltage_battery = 15.2
+        current_battery = 1.0
+        battery_remaining = 95
+        flightMode = "GUIDED"
+        navSpeed = 5.0
+
+        def takeOff(self, alt, blocking=True, callback=None):
+            calls["takeOff"].append(alt)
+            return True
+
+        def change_altitude(self, alt, blocking=True, callback=None):
+            calls["change_altitude"].append(alt)
+            return True
+
+        def setParams(self, params, blocking=True, callback=None):
+            calls["setParams"].append(params)
+
+        def setScenario(self, scenario, blocking=True, callback=None):
+            pass
+
+        def uploadMission(self, mission, blocking=True, callback=None):
+            calls["uploadMission"].append(mission)
+
+        def getMission(self, blocking=True):
+            return {"speed": 5.0, "takeOffAlt": 12.0, "waypoints": [{"lat": 41.2765, "lon": 1.9887, "alt": 12.0}, {"rotAbs": 90.0}]}
+
+    dm = gcs_app.manager
+    dm.backend_mode = "mavlink"
+    dm.dron = FakeDron()
+    try:
+        assert dm.execute_command("takeoff", {"alt": 7.6})[0] is True
+        assert isinstance(calls["takeOff"][0], int) and calls["takeOff"][0] == 8
+        assert dm.execute_command("change_altitude", {"alt": 12.4})[0] is True
+        assert isinstance(calls["change_altitude"][0], int) and calls["change_altitude"][0] == 12
+        assert dm.upload_scenario(juego1, max_alt=45.0, action="RTL", enabled=True)[0] is True
+        assert any(p["ID"] == "FENCE_ALT_MAX" and p["Value"] == 45.0 for p in calls["setParams"][0])
+        assert dm.upload_mission(sample_mission)[0] is True
+        assert len(calls["uploadMission"][0]["waypoints"]) == 2
+        ok_dl, dl_m = dm.download_mission()
+        assert ok_dl and dl_m["waypoints"][0]["cmd"] == "WAYPOINT" and dl_m["waypoints"][1]["cmd"] == "CONDITION_YAW"
+    finally:
+        dm.backend_mode = "disconnected"
+        dm.dron = None
+    print("[OK] Pruebas unitarias MAVLink/dronLink verificadas")
+
     print("\n=== TODAS LAS PRUEBAS PASARON CON ÉXITO ===")
 
 

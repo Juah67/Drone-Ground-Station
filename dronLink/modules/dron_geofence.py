@@ -34,7 +34,7 @@ def _buildScenario (self, fencePoints):
         }
         idx = 1
     scenario.append (fence)
-    if len (fencePoints) == num:
+    if len (fencePoints) == idx:
         # ya no hay fences de exclusión en el escenario
         return scenario
     else:
@@ -229,7 +229,7 @@ def _setScenario(self, scenario, brench = None, callback=None, params = None):
             self.vehicle.target_component,
             0,  # seq
             mavutil.mavlink.MAV_FRAME_GLOBAL,  # frame
-            mavutil.mavlink.MAV_CMD_NAV_FENCE_CIRCLE_EXCLUSION,  # command
+            mavutil.mavlink.MAV_CMD_NAV_FENCE_CIRCLE_INCLUSION,  # command
             0,  # current
             0,  # autocontinue
             inclusionFence ['radius'],  # radio del circulo,

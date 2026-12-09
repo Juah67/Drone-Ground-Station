@@ -42,7 +42,7 @@ def _changeHeading (self, absoluteDegrees, callback=None, params = None):
         15, # param 2, yaw speed deg/s
         1, # param 3, direction -1 ccw, 1 cw
         0, # param 4, relative offset 1, absolute angle 0
-        0, 0, 0, 0) # not used
+        0, 0, 0) # not used
     if self.verbose:
         logging.info("Inicio cambio de heading a: %s", str(absoluteDegrees))
     # espero hasta que haya alcanzado la orientación indicada
@@ -87,7 +87,7 @@ def _rotate (self, offset,direction = 'cw', callback=None, params = None):
         15, # param 2, yaw speed deg/s
         dir, # param 3, direction -1 ccw, 1 cw
         1, # param 4, relative offset 1, absolute angle 0
-        0, 0, 0, 0) # not used
+        0, 0, 0) # not used
     if self.verbose:
         logging.info("Inicio rotación de %s grados", str(offset))
     # espero hasta que haya alcanzado la orientación indicada
