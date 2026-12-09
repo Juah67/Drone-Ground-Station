@@ -1090,36 +1090,80 @@ async function bootstrap() {
     };
   });
 
-  // Keyboard WASD Flight Control
-  const kbdDirMap = {
-    w: "Forward",
-    s: "Back",
-    a: "Left",
-    d: "Right",
-    x: "Stop",
-    " ": "Up",
-    Shift: "Down",
+  // Keyboard WASD + Q/E + Space/Shift Hold-to-Move Flight Control (with Dead-Man Switch)
+  const kbdTrackedKeys = new Set(["w", "s", "a", "d", "q", "e", " ", "Shift"]);
+  const pressedKeys = new Set();
+  let kbdHoldTimer = null;
+
+  const sendManualVel = async (vx, vy, vz, yaw_rate) => {
+    try {
+      await apiPost("/api/command", {
+        action: "manual_vel",
+        payload: { vx, vy, vz, yaw_rate },
+      });
+    } catch (_) {}
   };
+
+  const computeAndSendKbdVel = () => {
+    const vx = (pressedKeys.has("w") ? 1 : 0) - (pressedKeys.has("s") ? 1 : 0);
+    const vy = (pressedKeys.has("d") ? 1 : 0) - (pressedKeys.has("a") ? 1 : 0);
+    const vz = (pressedKeys.has("Shift") ? 1 : 0) - (pressedKeys.has(" ") ? 1 : 0);
+    const yawRate = (pressedKeys.has("e") ? 1 : 0) - (pressedKeys.has("q") ? 1 : 0);
+    sendManualVel(vx, vy, vz, yawRate);
+  };
+
+  const stopKbdHold = () => {
+    const hadKeys = pressedKeys.size > 0;
+    pressedKeys.clear();
+    if (kbdHoldTimer) {
+      clearInterval(kbdHoldTimer);
+      kbdHoldTimer = null;
+    }
+    if (hadKeys && state.telemetry.connected && state.telemetry.armed) {
+      sendManualVel(0, 0, 0, 0);
+    }
+  };
+
+  document.getElementById("kbdFlightToggle").addEventListener("change", (ev) => {
+    if (!ev.target.checked) stopKbdHold();
+  });
+
+  window.addEventListener("blur", stopKbdHold);
+
   window.addEventListener("keydown", (ev) => {
     if (!document.getElementById("kbdFlightToggle").checked) return;
     if (["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName)) return;
     const k = ev.key.length === 1 ? ev.key.toLowerCase() : ev.key;
-    if (kbdDirMap[k]) {
+    if (k === "x") {
       ev.preventDefault();
-      if (ev.repeat) return;
-      sendCmd("go", { direction: kbdDirMap[k] });
-    } else if (k === "q" && !ev.repeat) {
-      sendCmd("change_heading", { heading: 20, relative: true, dir: -1 });
-    } else if (k === "e" && !ev.repeat) {
-      sendCmd("change_heading", { heading: 20, relative: true, dir: 1 });
+      stopKbdHold();
+      sendCmd("go", { direction: "Stop" });
+      return;
+    }
+    if (!kbdTrackedKeys.has(k)) return;
+    ev.preventDefault();
+    if (pressedKeys.has(k)) return;
+    pressedKeys.add(k);
+    computeAndSendKbdVel();
+    if (!kbdHoldTimer) {
+      kbdHoldTimer = setInterval(() => {
+        if (pressedKeys.size === 0 || !document.getElementById("kbdFlightToggle").checked) {
+          stopKbdHold();
+          return;
+        }
+        computeAndSendKbdVel();
+      }, 200);
     }
   });
+
   window.addEventListener("keyup", (ev) => {
-    if (!document.getElementById("kbdFlightToggle").checked) return;
-    if (["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName)) return;
     const k = ev.key.length === 1 ? ev.key.toLowerCase() : ev.key;
-    if (kbdDirMap[k] && kbdDirMap[k] !== "Stop") {
-      sendCmd("go", { direction: "Stop" });
+    if (!pressedKeys.has(k)) return;
+    pressedKeys.delete(k);
+    if (pressedKeys.size === 0) {
+      stopKbdHold();
+    } else {
+      computeAndSendKbdVel();
     }
   });
 

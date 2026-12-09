@@ -207,6 +207,8 @@ class InternalDroneSimulator:
         self.target_yaw: Optional[float] = None
         self.pad_direction: str = "Stop"
         self.pad_active: bool = False
+        self.manual_vel: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+        self.manual_vel_until: float = 0.0
 
         # Batería LiPo 4S (16.8V lleno -> 14.0V vacío)
         self.battery_pct = 98.0
@@ -556,7 +558,22 @@ class InternalDroneSimulator:
                             land_rate = 0.8 if self.alt < 2.5 else 2.2
                             des_vd = land_rate
 
-                    # 2. Navegación por Pad / Teclado
+                    # 2. Control continuo por teclado (WASD/QE/Espacio/Shift) con dead-man timeout
+                    elif self.manual_vel_until > now and self.flight_mode == "GUIDED" and self.state == "flying":
+                        mv_fwd, mv_right, mv_down, mv_yaw_dps = self.manual_vel
+                        yaw_rad = math.radians(self.yaw)
+                        des_vn = mv_fwd * math.cos(yaw_rad) - mv_right * math.sin(yaw_rad)
+                        des_ve = mv_fwd * math.sin(yaw_rad) + mv_right * math.cos(yaw_rad)
+                        des_vd = mv_down
+                        if abs(mv_down) > 0.01:
+                            self.target_alt = None
+                        elif self.target_alt is None:
+                            self.target_alt = self.alt
+                        if abs(mv_yaw_dps) > 0.1:
+                            self.yaw = (self.yaw + mv_yaw_dps * dt) % 360.0
+                            self.target_yaw = None
+
+                    # 2b. Navegación por Pad 3x3
                     elif self.pad_active:
                         d = self.pad_direction
                         diag = spd * 0.7071
@@ -1302,6 +1319,45 @@ class DroneManager:
             )
         if action == "go":
             return s.go(str(payload.get("direction", "Stop")))
+        if action == "manual_vel":
+            with s._lock:
+                if not s.armed or s.alt < 0.3:
+                    return False, "Despega primero para usar control por teclado"
+                if s.flight_mode in ("RTL", "LAND", "AUTO", "BRAKE") or s.state in ("returning", "landing"):
+                    return False, f"Control manual bloqueado por seguridad en modo {s.flight_mode}"
+                vx_n = max(-1.0, min(1.0, float(payload.get("vx", 0.0))))
+                vy_n = max(-1.0, min(1.0, float(payload.get("vy", 0.0))))
+                vz_n = max(-1.0, min(1.0, float(payload.get("vz", 0.0))))
+                yr_n = max(-1.0, min(1.0, float(payload.get("yaw_rate", 0.0))))
+                # Normalizar vector horizontal para no exceder nav_speed en diagonales
+                h_mag = math.hypot(vx_n, vy_n)
+                if h_mag > 1.0:
+                    vx_n /= h_mag
+                    vy_n /= h_mag
+                spd = max(0.5, s.nav_speed)
+                max_up = min(3.0, spd * 0.6)
+                max_dn = min(2.5, spd * 0.5)
+                mv_fwd = vx_n * spd
+                mv_right = vy_n * spd
+                mv_down = (vz_n * max_dn) if vz_n > 0 else (vz_n * max_up)
+                mv_yaw_dps = yr_n * 45.0
+
+                # Respetar límites de altitud de seguridad / Geofence
+                if s.fence_enabled and mv_down < 0 and s.alt >= s.fence_max_alt - 1.0:
+                    mv_down = 0.0
+                if mv_down > 0 and s.alt <= 0.6:
+                    mv_down = 0.0
+
+                s.pad_active = False
+                s.target_pos = None
+                if abs(mv_fwd) < 0.01 and abs(mv_right) < 0.01 and abs(mv_down) < 0.01 and abs(mv_yaw_dps) < 0.1:
+                    s.manual_vel = (0.0, 0.0, 0.0, 0.0)
+                    s.manual_vel_until = 0.0
+                    s.target_alt = s.alt
+                else:
+                    s.manual_vel = (mv_fwd, mv_right, mv_down, mv_yaw_dps)
+                    s.manual_vel_until = time.time() + 0.6
+            return True, "OK"
         if action == "set_speed":
             spd = max(0.5, min(25.0, float(payload.get("speed", 5.0))))
             s.nav_speed = spd
@@ -1377,6 +1433,63 @@ class DroneManager:
                 d.go(direction)
                 self._add_log("NAV", f"Navegación: {direction}")
                 return True, f"Dirección: {direction}"
+            if action == "manual_vel":
+                with self._lock:
+                    armed_now = self._mav_extra["armed"] if self._mav_extra["armed"] is not None else (
+                        d.state in ("armed", "takingOff", "flying", "returning", "landing")
+                    )
+                    fence_breached = bool(self._mav_extra["fence_breached"])
+                    f_enable = int(self.params_db.get("FENCE_ENABLE", 0))
+                    f_alt_max = float(self.params_db.get("FENCE_ALT_MAX", 120.0))
+                    f_alt_min = float(self.params_db.get("FENCE_ALT_MIN", 0.0))
+                    f_margin = float(self.params_db.get("FENCE_MARGIN", 2.0))
+                    p_up = float(self.params_db.get("PILOT_SPEED_UP", 250.0)) / 100.0
+                    p_dn = float(self.params_db.get("PILOT_SPEED_DN", 150.0)) / 100.0
+
+                mode_now = str(d.flightMode or "").upper()
+                if not armed_now or float(d.alt or 0.0) < 0.3:
+                    return False, "Despega primero para usar control por teclado"
+                if fence_breached or mode_now in ("RTL", "LAND", "BRAKE", "AUTO"):
+                    return False, f"Prioridad de seguridad/Geofence activa ({mode_now})"
+
+                vx_n = max(-1.0, min(1.0, float(payload.get("vx", 0.0))))
+                vy_n = max(-1.0, min(1.0, float(payload.get("vy", 0.0))))
+                vz_n = max(-1.0, min(1.0, float(payload.get("vz", 0.0))))
+                yr_n = max(-1.0, min(1.0, float(payload.get("yaw_rate", 0.0))))
+                h_mag = math.hypot(vx_n, vy_n)
+                if h_mag > 1.0:
+                    vx_n /= h_mag
+                    vy_n /= h_mag
+
+                spd = max(0.5, float(d.navSpeed or 1.0))
+                max_up = max(0.5, min(3.0, p_up if p_up > 0 else 2.5))
+                max_dn = max(0.5, min(2.5, p_dn if p_dn > 0 else 1.5))
+                vx = vx_n * spd
+                vy = vy_n * spd
+                vz = (vz_n * max_dn) if vz_n > 0 else (vz_n * max_up)
+                yaw_rate_rad = math.radians(yr_n * 45.0)
+
+                cur_alt = float(d.alt or 0.0)
+                if f_enable and f_alt_max > 0 and vz < 0 and cur_alt >= (f_alt_max - max(0.5, f_margin)):
+                    vz = 0.0
+                if vz > 0 and cur_alt <= max(0.6, f_alt_min):
+                    vz = 0.0
+
+                # Detener thread de dron_nav para evitar conflictos de comandos
+                d._stopGo()
+                msg = mavutil.mavlink.MAVLink_set_position_target_local_ned_message(
+                    10,
+                    d.vehicle.target_system,
+                    d.vehicle.target_component,
+                    mavutil.mavlink.MAV_FRAME_BODY_OFFSET_NED,
+                    0b0000011111000111,  # vx, vy, vz + yaw_rate habilitados
+                    0, 0, 0,
+                    vx, vy, vz,
+                    0, 0, 0,
+                    0, yaw_rate_rad,
+                )
+                d.vehicle.mav.send(msg)
+                return True, "OK"
             if action == "set_speed":
                 spd = max(0.5, float(payload.get("speed", 5.0)))
                 threading.Thread(target=d.changeNavSpeed, args=(spd,), daemon=True).start()
