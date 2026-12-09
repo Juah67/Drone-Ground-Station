@@ -1050,6 +1050,14 @@ class DroneManager:
             with self._lock:
                 self._mav_extra["armed"] = armed_flag
                 self._mav_extra["last_heartbeat"] = time.time()
+                # Sincronizar dron.state cuando se arma/despega desde otra GCS (ej. Mission Planner) o RC
+                if armed_flag:
+                    if float(dron.alt or 0.0) > 0.5 and dron.state in ("connected", "armed"):
+                        dron.state = "flying"
+                    elif dron.state == "connected":
+                        dron.state = "armed"
+                elif dron.state in ("armed", "flying", "landing", "returning", "takingOff"):
+                    dron.state = "connected"
 
         mh.register_handler("HEARTBEAT", on_heartbeat)
         mh.register_handler("ATTITUDE", on_attitude)

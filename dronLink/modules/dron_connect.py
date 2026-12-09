@@ -13,16 +13,18 @@ ha pasado mucho tiempo desde que se armó sin despegar'''
 def _handle_heartbeat(self, msg):
     if getattr(msg, "type", None) == mavutil.mavlink.MAV_TYPE_GCS or getattr(msg, "autopilot", None) == mavutil.mavlink.MAV_AUTOPILOT_INVALID:
         return
-    if msg.base_mode == 89 and self.state == 'armed':
-        self.state = 'connected'
+    armed_flag = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
+    if armed_flag:
+        if float(self.alt or 0.0) > 0.5 and self.state in ('connected', 'armed'):
+            self.state = 'flying'
+        elif self.state == 'connected':
+            self.state = 'armed'
+    else:
+        if self.state in ('armed', 'flying', 'landing', 'returning', 'takingOff'):
+            self.state = 'connected'
+            if self.verbose:
+                logging.info("El dron se acaba de desarmar")
 
-        if self.verbose:
-            logging.info("El dron se acaba de desarmar")
-
-    '''if msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED and self.state == 'connected':
-        print ("Vuelo a armar")
-        self.state = 'armed'
-        '''
     mode = mavutil.mode_string_v10(msg)
     if not 'Mode(0x000000' in str(mode):
         self.flightMode = mode
