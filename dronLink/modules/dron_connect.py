@@ -11,6 +11,8 @@ ha pasado mucho tiempo desde que se armó sin despegar'''
 
 
 def _handle_heartbeat(self, msg):
+    if getattr(msg, "type", None) == mavutil.mavlink.MAV_TYPE_GCS or getattr(msg, "autopilot", None) == mavutil.mavlink.MAV_AUTOPILOT_INVALID:
+        return
     if msg.base_mode == 89 and self.state == 'armed':
         self.state = 'connected'
 

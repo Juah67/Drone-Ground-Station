@@ -1014,6 +1014,20 @@ class DroneManager:
                 self._mav_extra["fence_breached"] = bool(getattr(msg, "breach_status", 0))
 
         def on_heartbeat(msg):
+            # Ignorar heartbeats de otras GCS (p. ej. Mission Planner) o componentes ajenos al autopiloto
+            msg_type = getattr(msg, "type", None)
+            autopilot = getattr(msg, "autopilot", None)
+            if msg_type == getattr(mavutil.mavlink, "MAV_TYPE_GCS", 6) or autopilot == getattr(mavutil.mavlink, "MAV_AUTOPILOT_INVALID", 8):
+                return
+            get_sys = getattr(msg, "get_srcSystem", None)
+            target_sys = getattr(getattr(dron, "vehicle", None), "target_system", 0)
+            if callable(get_sys) and target_sys and get_sys() != target_sys:
+                return
+            get_comp = getattr(msg, "get_srcComponent", None)
+            target_comp = getattr(getattr(dron, "vehicle", None), "target_component", 0)
+            if callable(get_comp) and target_comp and get_comp() != target_comp:
+                return
+
             base_mode = int(getattr(msg, "base_mode", 0) or 0)
             armed_flag = bool(base_mode & getattr(mavutil.mavlink, "MAV_MODE_FLAG_SAFETY_ARMED", 128))
             with self._lock:
